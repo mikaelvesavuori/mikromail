@@ -1,15 +1,19 @@
 {
   "name": "mikromail",
   "description": "Lightweight replacement for Nodemailer, supporting HTML, international symbols, and more.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Mikael Vesavuori",
   "license": "MIT",
   "keywords": [
     "email",
     "node"
   ],
+  "engines": {
+    "node": ">=18"
+  },
   "main": "lib/index.js",
   "module": "lib/index.mjs",
+  "types": "lib/index.d.ts",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/mikaelvesavuori/mikromail.git"
@@ -20,40 +24,44 @@
   "homepage": "https://github.com/mikaelvesavuori/mikromail",
   "exports": {
     ".": {
-      "require": "./lib/index.js",
-      "import": "./lib/index.mjs"
+      "import": {
+        "types": "./lib/index.d.mts",
+        "default": "./lib/index.mjs"
+      },
+      "require": {
+        "types": "./lib/index.d.ts",
+        "default": "./lib/index.js"
+      }
     }
   },
   "files": [
-    "/lib",
-    "!/lib/**/*.map",
-    "!/tests"
+    "lib",
+    "!lib/**/*.map"
   ],
   "scripts": {
     "test": "npm run test:licenses && npm run test:types && npm run lint && npm run test:unit",
     "test:types": "npx type-coverage --at-least 95 --strict --ignore-files \"tests/**/*.ts\" --ignore-files \"*.ts\" --ignore-files \"src/errors/*.ts\" --ignore-files \"testdata/*.ts\"",
-    "test:licenses": "npx license-compliance --direct --allow 'MIT;ISC;0BSD;BSD-2-Clause;BSD-3-Clause;Apache-2.0;Unlicense;CC0-1.0'",
+    "test:licenses": "npx license-compliance --direct --exclude '/^@biomejs\\/biome$/' --allow 'MIT;ISC;0BSD;BSD-2-Clause;BSD-3-Clause;Apache-2.0;Unlicense;CC0-1.0'",
     "test:unit": "npx vitest run --coverage",
     "test:watch": "npx vitest --watch",
     "build": "npm run clean && npm run build:tsup",
     "build:tsup": "npm run clean && tsup src --format esm,cjs --dts && mv dist lib",
     "clean": "rm -rf lib && rm -rf dist",
-    "lint": "npx @biomejs/biome check --write ./src ./tests",
+    "lint": "npx @biomejs/biome check ./src ./tests",
+    "lint:fix": "npx @biomejs/biome check --write ./src ./tests",
     "package": "npm pack",
     "prepublishOnly": "npm run build",
     "prepare": "husky"
   },
   "devDependencies": {
-    "@biomejs/biome": "2",
-    "@types/node": "latest",
-    "@vitest/coverage-v8": "4",
-    "husky": "9",
-    "license-compliance": "latest",
-    "tslib": "latest",
-    "tsup": "8",
-    "tsx": "latest",
-    "type-coverage": "2",
-    "typescript": "5",
-    "vitest": "4"
+    "@biomejs/biome": "^2.6.11",
+    "@types/node": "^26.6.12",
+    "@vitest/coverage-v8": "^4.1.12",
+    "husky": "^9.1.7",
+    "license-compliance": "^4.0.0",
+    "tsup": "^8.5.1",
+    "type-coverage": "^2.31.3",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
   }
 }

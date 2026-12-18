@@ -6,10 +6,7 @@ import { promises as dnsPromises } from 'node:dns';
  */
 export function encodeQuotedPrintable(text: string): string {
   // First convert line endings to CRLF
-  let result = text.replace(/\r?\n/g, '\r\n');
-
-  // Replace = with =3D first (to avoid double encoding)
-  result = result.replace(/=/g, '=3D');
+  const result = text.replace(/\r?\n/g, '\r\n');
 
   // Convert the string to UTF-8 bytes
   const utf8Bytes = new TextEncoder().encode(result);
@@ -24,7 +21,13 @@ export function encodeQuotedPrintable(text: string): string {
 
     // Only ASCII printable characters (except =) and space can be represented as is
     if ((byte >= 33 && byte <= 126 && byte !== 61) || byte === 32) {
-      chunk = String.fromCharCode(byte);
+      // A space at the end of a line must be encoded as =20 (RFC 2045 §6.7)
+      const next = utf8Bytes[i + 1];
+      if (byte === 32 && (next === 13 || next === 10 || next === undefined)) {
+        chunk = '=20';
+      } else {
+        chunk = String.fromCharCode(byte);
+      }
     } else if (byte === 13 || byte === 10) {
       // Keep CR and LF as is
       chunk = String.fromCharCode(byte);
@@ -57,8 +60,17 @@ export function encodeQuotedPrintable(text: string): string {
  */
 export function validateEmail(email: string): boolean {
   try {
-    // Split into local part and domain
-    const [localPart, domain] = email.split('@');
+    // Reject any control characters outright (prevents header/envelope injection)
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-char rejection
+    if (/[\x00-\x1F\x7F]/.test(email)) return false;
+
+    // Split into local part and domain; quoted local parts are not supported
+    const firstAt = email.indexOf('@');
+    const lastAt = email.lastIndexOf('@');
+    if (firstAt === -1 || firstAt !== lastAt) return false;
+
+    const localPart = email.slice(0, firstAt);
+    const domain = email.slice(firstAt + 1);
 
     // Basic rules for local part
     if (!localPart || localPart.length > 64) return false;
@@ -80,10 +92,19 @@ export function validateEmail(email: string): boolean {
     // Handle IP address domains
     if (domain.startsWith('[') && domain.endsWith(']')) {
       const ipContent = domain.slice(1, -1);
-      if (ipContent.startsWith('IPv6:')) return true; // Accept IPv6 format
 
-      const ipv4Regex = /^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$/;
-      return ipv4Regex.test(ipContent);
+      if (ipContent.toLowerCase().startsWith('ipv6:')) {
+        const ipv6 = ipContent.slice(5);
+        // IPv6 literals must be hex groups and colons (optionally dots), nothing else
+        return /^[0-9a-fA-F:.]+$/.test(ipv6) && ipv6.includes(':');
+      }
+
+      const ipv4Regex = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+      const ipv4Match = ipv4Regex.exec(ipContent);
+      if (!ipv4Match) return false;
+
+      // Each octet must be a number between 0 and 255
+      return ipv4Match.slice(1).every((octet) => Number(octet) <= 255);
     }
 
     // Check for invalid dot placement in domain
@@ -108,6 +129,25 @@ export function validateEmail(email: string): boolean {
   } catch (_error) {
     return false;
   }
+}
+
+/**
+ * Extract a bare email address from a header-style address value.
+ * Supports both "user@domain.com" and "Display Name <user@domain.com>" formats.
+ */
+export function extractEmailAddress(value: string): string {
+  const trimmed = value.trim();
+  const match = /<([^<>]+)>/.exec(trimmed);
+  return match?.[1]?.trim() || trimmed;
+}
+
+/**
+ * Returns true if the value contains any control characters
+ * (used for envelope/EHLO values that bypass full validation)
+ */
+export function containsControlCharacters(value: string): boolean {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-char detection
+  return /[\x00-\x1F\x7F]/.test(value);
 }
 
 /**

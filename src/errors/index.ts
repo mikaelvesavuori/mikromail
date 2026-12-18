@@ -3,9 +3,7 @@
  */
 export class ValidationError extends Error {
   constructor(message: string) {
-    super();
+    super(message);
     this.name = 'ValidationError';
-    this.message = message;
-    this.cause = { statusCode: 400 };
   }
 }

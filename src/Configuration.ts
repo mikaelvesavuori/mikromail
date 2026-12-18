@@ -12,6 +12,7 @@ import { ValidationError } from './errors/index.js';
  */
 export class Configuration {
   private readonly config: SMTPConfiguration;
+  private configFileError?: Error;
   private readonly defaults = {
     configFilePath: 'mikromail.config.json',
     args: []
@@ -30,8 +31,8 @@ export class Configuration {
   }
 
   /**
-   * @description Creates a configuration object by merging defaults, config file settings,
-   * and CLI arguments (in order of increasing precedence)
+   * @description Creates a configuration object by merging defaults, direct config,
+   * config file settings, and CLI arguments (in order of increasing precedence)
    * @param configFilePath Path to the configuration file.
    * @param args Command line arguments array.
    * @param configuration User-provided configuration input.
@@ -60,11 +61,9 @@ export class Configuration {
       try {
         const fileContent = readFileSync(configFilePath, 'utf8');
         fileConfig = JSON.parse(fileContent);
-        console.log(`Loaded configuration from ${configFilePath}`);
       } catch (error) {
-        console.error(
-          `Error reading config file: ${error instanceof Error ? error.message : String(error)}`
-        );
+        // Defer reporting to validate(), so get() throws a ValidationError
+        this.configFileError = error as Error;
       }
     }
 
@@ -130,7 +129,32 @@ export class Configuration {
    * @throws Error if the configuration is invalid.
    */
   private validate(): void {
+    if (this.configFileError)
+      throw new ValidationError(
+        `Error reading config file: ${this.configFileError.message}`
+      );
+
     if (!this.config.host) throw new ValidationError('Host value not found');
+
+    if (
+      this.config.port !== undefined &&
+      (!Number.isInteger(this.config.port) ||
+        this.config.port < 1 ||
+        this.config.port > 65535)
+    )
+      throw new ValidationError('Port must be an integer between 1 and 65535');
+
+    if (
+      this.config.timeout !== undefined &&
+      (!Number.isFinite(this.config.timeout) || this.config.timeout <= 0)
+    )
+      throw new ValidationError('Timeout must be a positive number');
+
+    if (
+      this.config.maxRetries !== undefined &&
+      (!Number.isInteger(this.config.maxRetries) || this.config.maxRetries < 0)
+    )
+      throw new ValidationError('Max retries must be a non-negative integer');
   }
 
   /**

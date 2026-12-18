@@ -9,10 +9,15 @@ describe('Basic ASCII text tests', () => {
     expect(result).toBe('Hello, world!');
   });
 
+  test('It should encode trailing spaces at end of line as =20', () => {
+    expect(encodeQuotedPrintable('trail \nnext')).toBe('trail=20\r\nnext');
+    expect(encodeQuotedPrintable('trail ')).toBe('trail=20');
+  });
+
   test('It should encode equals sign', () => {
     const input = 'a=b';
     const result = encodeQuotedPrintable(input);
-    expect(result).toBe('a=3D3Db');
+    expect(result).toBe('a=3Db');
   });
 });
 
@@ -103,7 +108,7 @@ describe('Complex mixed content tests', () => {
     const input = 'Price = €50';
     const result = encodeQuotedPrintable(input);
 
-    expect(result).toContain('Price =3D3D =E2=82=AC50');
+    expect(result).toContain('Price =3D =E2=82=AC50');
     expect(result).toContain('='); // For the Euro symbol
   });
 });

@@ -2,7 +2,7 @@
 
 **Lightweight replacement for Nodemailer, supporting HTML, international symbols, and more**.
 
-![Build Status](https://github.com/mikaelvesavuori/mikromail/workflows/main/badge.svg)
+![Build Status](https://github.com/mikaelvesavuori/mikromail/actions/workflows/build.yml/badge.svg)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](https://opensource.org/licenses/MIT)
 
 ---
@@ -33,8 +33,11 @@ const emailOptions = {
   to: 'you@yourdomain.com' // You can also send to multiple recipients: ['sam@acmecorp.cloud', 'sammy@acmecorp.cloud']
 };
 
-await new MikroMail({ config }).send(emailOptions);
+const result = await new MikroMail({ config }).send(emailOptions);
+// { success: true, messageId: '<...>', message: 'Email sent successfully' }
 ```
+
+`send()` resolves with a `SendResult` (`{ success, messageId?, message?, error? }`) so you can handle failures programmatically instead of relying on logs.
 
 ### Bigger example
 
@@ -87,6 +90,26 @@ const emailOptions = {
 };
 
 await new MikroMail({ config }).send(emailOptions);
+```
+
+### Attachments
+
+You can attach files — either as raw bytes or as a base64/hex-encoded string:
+
+```typescript
+await new MikroMail({ config }).send({
+  from: 'me@mydomain.com',
+  to: 'you@yourdomain.com',
+  subject: 'Report',
+  text: 'See attached.',
+  attachments: [
+    {
+      filename: 'report.pdf',
+      content: pdfBytes, // Uint8Array/Buffer, or a base64 string with encoding: 'base64'
+      contentType: 'application/pdf'
+    }
+  ]
+});
 ```
 
 ## Provider-specific configurations

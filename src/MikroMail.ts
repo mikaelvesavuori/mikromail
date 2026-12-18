@@ -1,4 +1,9 @@
-import type { ConfigurationOptions, EmailOptions } from './interfaces/index.js';
+import type {
+  ConfigurationOptions,
+  EmailOptions,
+  SendResult,
+  SMTPConfiguration
+} from './interfaces/index.js';
 
 import { Configuration } from './Configuration.js';
 import { SMTPClient } from './SMTPClient.js';
@@ -24,7 +29,7 @@ import { verifyEmailDomain } from './utils/index.js';
  */
 export class MikroMail {
   private readonly smtpClient: SMTPClient;
-  private readonly config: any;
+  private readonly config: SMTPConfiguration;
 
   constructor(options?: ConfigurationOptions) {
     const config = new Configuration(options).get();
@@ -37,8 +42,9 @@ export class MikroMail {
 
   /**
    * Sends an email to valid domains.
+   * @returns The result of the send operation.
    */
-  public async send(emailOptions: EmailOptions) {
+  public async send(emailOptions: EmailOptions): Promise<SendResult> {
     try {
       const recipients = Array.isArray(emailOptions.to)
         ? emailOptions.to
@@ -49,23 +55,20 @@ export class MikroMail {
         for (const recipient of recipients) {
           const hasMXRecords = await verifyEmailDomain(recipient);
           if (!hasMXRecords)
-            console.error(
+            console.warn(
               `Warning: No MX records found for recipient domain: ${recipient}`
             );
         }
       }
 
-      const result = await this.smtpClient.sendEmail(emailOptions);
-
-      if (result.success) console.log(`Message ID: ${result.messageId}`);
-      else console.error(`Failed to send email: ${result.error}`);
-
-      await this.smtpClient.close();
+      return await this.smtpClient.sendEmail(emailOptions);
     } catch (error) {
-      console.error(
-        'Error in email sending process:',
-        (error as Error).message
-      );
+      return {
+        success: false,
+        error: `Error in email sending process: ${(error as Error).message}`
+      };
+    } finally {
+      await this.smtpClient.close();
     }
   }
 }

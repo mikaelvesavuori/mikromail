@@ -38,7 +38,8 @@ export interface EmailOptions {
  */
 export interface Attachment {
   filename: string;
-  content: string | Buffer;
+  /** Raw content — either a string (optionally with `encoding`) or bytes */
+  content: string | Uint8Array;
   contentType?: string;
   encoding?: 'base64' | 'hex' | 'binary';
 }

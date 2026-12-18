@@ -5,13 +5,19 @@ import os from 'node:os';
 import tls from 'node:tls';
 
 import type {
+  Attachment,
   AuthMethod,
   EmailOptions,
   SMTPConfiguration,
   SendResult
 } from './interfaces/index.js';
 
-import { validateEmail } from './utils/index.js';
+import {
+  containsControlCharacters,
+  encodeQuotedPrintable,
+  extractEmailAddress,
+  validateEmail
+} from './utils/index.js';
 
 /**
  * Enhanced SMTP client for sending emails without dependencies
@@ -30,8 +36,8 @@ export class SMTPClient {
   constructor(config: SMTPConfiguration) {
     this.config = {
       host: config.host,
-      user: config.user,
-      password: config.password,
+      user: config.user ?? '',
+      password: config.password ?? '',
       port: config.port ?? (config.secure ? 465 : 587),
       secure: config.secure ?? true,
       debug: config.debug ?? false,
@@ -101,6 +107,7 @@ export class SMTPClient {
     this.socket = tls.connect({
       host: this.config.host,
       port: this.config.port,
+      servername: this.config.host, // Required for SNI and hostname verification
       rejectUnauthorized: true, // Always validate TLS certificates
       minVersion: 'TLSv1.2', // Enforce TLS 1.2 or higher
       ciphers: 'HIGH:!aNULL:!MD5:!RC4'
@@ -185,15 +192,15 @@ export class SMTPClient {
       const plainSocket = this.socket as net.Socket;
 
       // Create a new TLS socket by upgrading the existing plain socket
-      const tlsOptions = {
+      const tlsOptions: tls.ConnectionOptions = {
         socket: plainSocket,
         host: this.config.host,
+        servername: this.config.host, // Required for SNI and hostname verification
         rejectUnauthorized: true,
         minVersion: 'TLSv1.2',
         ciphers: 'HIGH:!aNULL:!MD5:!RC4'
       };
 
-      // @ts-expect-error
       const tlsSocket = tls.connect(tlsOptions);
 
       tlsSocket.once('error', (err) => {
@@ -224,12 +231,16 @@ export class SMTPClient {
    */
   async sendCommand(
     command: string,
-    expectedCode: number,
+    expectedCode: number | number[],
     timeout = this.config.timeout
   ): Promise<string> {
     if (!this.socket || !this.connected) {
       throw new Error('Not connected to SMTP server');
     }
+
+    const expectedCodes = Array.isArray(expectedCode)
+      ? expectedCode
+      : [expectedCode];
 
     return new Promise((resolve, reject) => {
       const commandTimeout = setTimeout(() => {
@@ -256,8 +267,8 @@ export class SMTPClient {
 
             this.log(`SMTP Response: ${responseData.trim()}`);
 
-            // Check if the response code matches the expected code
-            if (matches[1] === expectedCode.toString()) {
+            // Check if the response code matches the expected code(s)
+            if (expectedCodes.includes(Number(matches[1]))) {
               resolve(responseData.trim());
             } else {
               reject(new Error(`SMTP Error: ${responseData.trim()}`));
@@ -268,13 +279,17 @@ export class SMTPClient {
 
       this.socket!.on('data', onData);
 
-      // Don't log sensitive information
+      // Don't log sensitive information or full message bodies
+      const isMessageContent = command.includes('\r\n');
       if (
         command.startsWith('AUTH PLAIN') ||
         command.startsWith('AUTH LOGIN') ||
+        command.startsWith('AUTH CRAM-MD5') ||
         (this.lastCommand === 'AUTH LOGIN' && !command.startsWith('AUTH'))
       ) {
         this.log('SMTP Command: [Credentials hidden]');
+      } else if (isMessageContent) {
+        this.log('SMTP Command: [Message content hidden]');
       } else {
         this.log(`SMTP Command: ${command}`);
       }
@@ -288,15 +303,26 @@ export class SMTPClient {
    * Parse EHLO response to determine server capabilities
    */
   private parseCapabilities(ehloResponse: string): void {
-    const lines = ehloResponse.split('\r\n');
+    const lines = ehloResponse
+      .split('\r\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+
     this.serverCapabilities = [];
 
-    for (let i = 1; i < lines.length; i++) {
-      const line = lines[i];
-      if (line.match(/^\d{3}/) && line.charAt(3) === ' ') {
-        const capability = line.substr(4).toUpperCase();
-        this.serverCapabilities.push(capability);
-      }
+    for (let i = 0; i < lines.length; i++) {
+      const match = /^\d{3}([- ])\s?(.*)$/.exec(lines[i]);
+      if (!match) continue;
+
+      const separator = match[1];
+      const value = match[2].trim().toUpperCase();
+      if (!value) continue;
+
+      // In a multiline greeting the first line is "250-<server name>",
+      // which is not a capability
+      if (i === 0 && separator === '-') continue;
+
+      this.serverCapabilities.push(value);
     }
 
     this.log(`Server capabilities: ${this.serverCapabilities.join(', ')}`);
@@ -388,9 +414,10 @@ export class SMTPClient {
     const response = await this.sendCommand('AUTH CRAM-MD5', 334);
 
     // Extract challenge
-    const challenge = Buffer.from(response.substr(4), 'base64').toString(
-      'utf8'
-    );
+    const challenge = Buffer.from(
+      response.replace(/^334\s*/i, '').trim(),
+      'base64'
+    ).toString('utf8');
 
     // Calculate HMAC digest
     const hmac = crypto.createHmac('md5', this.config.password);
@@ -424,20 +451,34 @@ export class SMTPClient {
    * Encode string according to RFC 2047 for headers with non-ASCII characters
    */
   private encodeHeaderValue(value: string): string {
-    // Check if we need encoding (contains non-ASCII characters)
-    // biome-ignore lint/suspicious/noControlCharactersInRegex: <explanation>
-    if (/^[\x00-\x7F]*$/.test(value)) {
+    // Check if we need encoding (contains only printable ASCII)
+    if (/^[\x20-\x7E]*$/.test(value)) {
       return value;
     }
 
-    // Encode as quoted-printable
-    return `=?UTF-8?Q?${
-      // biome-ignore lint/suspicious/noControlCharactersInRegex: <explanation>
-      value.replace(/[^\x00-\x7F]/g, (c) => {
-        const hex = c.charCodeAt(0).toString(16).toUpperCase();
-        return `=${hex.length < 2 ? `0${hex}` : hex}`;
-      })
-    }?=`;
+    // Encode as quoted-printable, byte by byte over the UTF-8 representation
+    const bytes = Buffer.from(value, 'utf8');
+    let encoded = '';
+
+    for (const byte of bytes) {
+      if (byte === 32) {
+        // Space must be encoded as underscore in Q-encoding
+        encoded += '_';
+      } else if (
+        byte >= 33 &&
+        byte <= 126 &&
+        byte !== 61 && // '='
+        byte !== 63 && // '?'
+        byte !== 95
+      ) {
+        // '_'
+        encoded += String.fromCharCode(byte);
+      } else {
+        encoded += `=${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+      }
+    }
+
+    return `=?UTF-8?Q?${encoded}?=`;
   }
 
   /**
@@ -476,9 +517,6 @@ export class SMTPClient {
       'MIME-Version: 1.0'
     ];
 
-    //const recipients = Array.isArray(to) ? to.join(', ') : to;
-    //headers.push(`To: ${this.sanitizeHeader(recipients)}`);
-
     // Optional headers
     if (options.cc) {
       const cc = Array.isArray(options.cc) ? options.cc.join(', ') : options.cc;
@@ -493,7 +531,14 @@ export class SMTPClient {
       for (const [name, value] of Object.entries(options.headers)) {
         // Skip any headers that could cause injection
         if (!/^[a-zA-Z0-9-]+$/.test(name)) continue;
-        if (/^(from|to|cc|bcc|subject|date|message-id)$/i.test(name)) continue;
+        // Skip reserved headers that MikroMail manages itself,
+        // so the MIME structure cannot be corrupted by callers
+        if (
+          /^(from|to|cc|bcc|subject|date|message-id|mime-version|content-type|content-transfer-encoding|content-disposition)$/i.test(
+            name
+          )
+        )
+          continue;
 
         headers.push(`${name}: ${this.sanitizeHeader(value)}`);
       }
@@ -503,48 +548,193 @@ export class SMTPClient {
   }
 
   /**
-   * Create a multipart email with text and HTML parts
+   * Create a body part with quoted-printable transfer encoding
    */
-  private createMultipartEmail(options: EmailOptions): string {
-    const { text, html } = options;
-    const headers = this.createEmailHeaders(options);
-    const boundary = this.generateBoundary();
+  private createTextPart(contentType: string, body: string): string {
+    return [
+      `Content-Type: ${contentType}; charset=utf-8`,
+      'Content-Transfer-Encoding: quoted-printable',
+      '',
+      encodeQuotedPrintable(body)
+    ].join('\r\n');
+  }
 
-    if (html && text) {
-      // Multipart alternative for both HTML and text
-      headers.push(
-        `Content-Type: multipart/alternative; boundary="${boundary}"`
+  /**
+   * Sanitize an attachment filename for safe use in headers
+   */
+  private sanitizeAttachmentFilename(filename: string): string {
+    const sanitized = filename
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/["\\]/g, '_')
+      .trim();
+
+    return sanitized || 'attachment';
+  }
+
+  /**
+   * Convert attachment content to a Buffer, honoring the declared encoding
+   */
+  private attachmentToBuffer(attachment: Attachment): Buffer {
+    if (typeof attachment.content !== 'string') {
+      // Bytes are used as-is (Buffer.from copies/views the data)
+      return Buffer.from(
+        attachment.content.buffer,
+        attachment.content.byteOffset,
+        attachment.content.byteLength
       );
-
-      return `${headers.join('\r\n')}\r\n\r\n--${boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${text || ''}\r\n\r\n--${boundary}\r\nContent-Type: text/html; charset=utf-8\r\n\r\n${html || ''}\r\n\r\n--${boundary}--\r\n`;
     }
 
-    headers.push('Content-Type: text/html; charset=utf-8');
+    switch (attachment.encoding) {
+      case 'base64':
+        return Buffer.from(attachment.content, 'base64');
+      case 'hex':
+        return Buffer.from(attachment.content, 'hex');
+      case 'binary':
+        return Buffer.from(attachment.content, 'binary');
+      default:
+        return Buffer.from(attachment.content, 'utf8');
+    }
+  }
 
-    if (html) return `${headers.join('\r\n')}\r\n\r\n${html}`;
+  /**
+   * Create a MIME part for an attachment
+   */
+  private createAttachmentPart(attachment: Attachment): string {
+    const filename = this.sanitizeAttachmentFilename(attachment.filename);
+    const contentType =
+      attachment.contentType?.replace(/[\r\n\t]+/g, ' ').trim() ||
+      'application/octet-stream';
 
-    return `${headers.join('\r\n')}\r\n\r\n${text || ''}`;
+    const buffer = this.attachmentToBuffer(attachment);
+    // Base64-encode and fold lines to 76 characters as per RFC 2045
+    const base64 = (buffer.toString('base64').match(/.{1,76}/g) || []).join(
+      '\r\n'
+    );
+
+    const partHeaders = [
+      `Content-Type: ${contentType}; name="${filename}"`,
+      'Content-Transfer-Encoding: base64'
+    ];
+
+    // Prefer filename* (RFC 5987) for non-ASCII filenames
+    if (/[^\x20-\x7E]/.test(attachment.filename)) {
+      partHeaders.push(
+        `Content-Disposition: attachment; filename="${filename.replace(/[^\x20-\x7E]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(attachment.filename)}`
+      );
+    } else {
+      partHeaders.push(
+        `Content-Disposition: attachment; filename="${filename}"`
+      );
+    }
+
+    partHeaders.push('', base64);
+
+    return partHeaders.join('\r\n');
+  }
+
+  /**
+   * Create email message with text/HTML parts and optional attachments
+   */
+  private createMessage(options: EmailOptions): string {
+    const { text, html, attachments } = options;
+    const headers = this.createEmailHeaders(options);
+
+    const alternativeContent = (): {
+      headers: string[];
+      content: string;
+    } => {
+      if (html && text) {
+        // Multipart alternative for both HTML and text
+        const boundary = this.generateBoundary();
+        const content = [
+          `--${boundary}\r\n${this.createTextPart('text/plain', text)}`,
+          `--${boundary}\r\n${this.createTextPart('text/html', html)}`,
+          `--${boundary}--`
+        ].join('\r\n');
+
+        return {
+          headers: [
+            `Content-Type: multipart/alternative; boundary="${boundary}"`
+          ],
+          content
+        };
+      }
+
+      if (html) {
+        return {
+          headers: [
+            'Content-Type: text/html; charset=utf-8',
+            'Content-Transfer-Encoding: quoted-printable'
+          ],
+          content: encodeQuotedPrintable(html)
+        };
+      }
+
+      return {
+        headers: [
+          'Content-Type: text/plain; charset=utf-8',
+          'Content-Transfer-Encoding: quoted-printable'
+        ],
+        content: encodeQuotedPrintable(text || '')
+      };
+    };
+
+    const body = alternativeContent();
+
+    const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
+
+    if (!hasAttachments) {
+      return [...headers, ...body.headers, '', body.content].join('\r\n');
+    }
+
+    // Wrap in multipart/mixed when attachments are present
+    const mixedBoundary = this.generateBoundary();
+    const parts = [
+      [...body.headers, '', body.content].join('\r\n'),
+      ...attachments.map((attachment) => this.createAttachmentPart(attachment))
+    ];
+
+    headers.push(`Content-Type: multipart/mixed; boundary="${mixedBoundary}"`);
+
+    const mixedContent =
+      parts.map((part) => `--${mixedBoundary}\r\n${part}`).join('\r\n') +
+      `\r\n--${mixedBoundary}--`;
+
+    return [...headers, '', mixedContent].join('\r\n');
+  }
+
+  /**
+   * Return a syntactically valid EHLO domain derived from the configured client name
+   */
+  private ehloDomain(): string {
+    // EHLO <domain> must be an RFC 5321 ehlo-domain; replace anything invalid
+    // with dashes so a strange hostname cannot break (or poison) the command
+    const sanitized = this.config.clientName
+      .replace(/[^a-zA-Z0-9.:[\]-]/g, '-')
+      .slice(0, 255);
+
+    return sanitized || 'localhost';
   }
 
   /**
    * Perform full SMTP handshake, including STARTTLS if needed
    */
   private async smtpHandshake(): Promise<void> {
+    const clientName = this.ehloDomain();
+
     // Initial EHLO
-    const ehloResponse = await this.sendCommand(
-      `EHLO ${this.config.clientName}`,
-      250
-    );
+    const ehloResponse = await this.sendCommand(`EHLO ${clientName}`, 250);
     this.parseCapabilities(ehloResponse);
 
     // Check if we need to upgrade to TLS via STARTTLS
+    // Never upgrade if already in secure mode, and never allow a downgrade
     if (!this.secureMode && this.serverCapabilities.includes('STARTTLS')) {
       await this.sendCommand('STARTTLS', 220);
       await this.upgradeToTLS();
 
       // After STARTTLS, we need to EHLO again
       const secureEhloResponse = await this.sendCommand(
-        `EHLO ${this.config.clientName}`,
+        `EHLO ${clientName}`,
         250
       );
       this.parseCapabilities(secureEhloResponse);
@@ -552,7 +742,7 @@ export class SMTPClient {
 
     // Only authenticate if skipAuthentication is not set to true
     // This allows testing with servers that don't require authentication
-    if (!(this.config as any).skipAuthentication) {
+    if (!this.config.skipAuthentication) {
       // Authenticate using the best method
       await this.authenticate();
     } else {
@@ -561,17 +751,91 @@ export class SMTPClient {
   }
 
   /**
+   * Extract bare addresses (failing closed on control characters) and validate them
+   */
+  private prepareAddresses(
+    rawFrom: string,
+    rawTo: string[],
+    rawCc: string[],
+    rawBcc: string[]
+  ):
+    | { error: string }
+    | {
+        from: string;
+        recipients: string[];
+        cc: string[];
+        bcc: string[];
+      } {
+    // Never allow control characters into envelope commands,
+    // even when format validation is skipped
+    const allRaw = [rawFrom, ...rawTo, ...rawCc, ...rawBcc];
+    for (const value of allRaw) {
+      if (containsControlCharacters(value)) {
+        return { error: 'Address contains invalid control characters' };
+      }
+    }
+
+    const from = extractEmailAddress(rawFrom);
+    const recipients = rawTo.map(extractEmailAddress);
+    const cc = rawCc.map(extractEmailAddress);
+    const bcc = rawBcc.map(extractEmailAddress);
+
+    if (this.config.skipEmailValidation) {
+      this.log('Email validation skipped (testing mode)');
+      return { from, recipients, cc, bcc };
+    }
+
+    if (!validateEmail(from)) {
+      return { error: 'Invalid email address format' };
+    }
+
+    for (const recipient of recipients) {
+      if (!validateEmail(recipient)) {
+        return {
+          error: `Invalid recipient email address format: ${recipient}`
+        };
+      }
+    }
+
+    for (const ccAddress of cc) {
+      if (!validateEmail(ccAddress)) {
+        return { error: `Invalid CC email address format: ${ccAddress}` };
+      }
+    }
+
+    for (const bccAddress of bcc) {
+      if (!validateEmail(bccAddress)) {
+        return { error: `Invalid BCC email address format: ${bccAddress}` };
+      }
+    }
+
+    return { from, recipients, cc, bcc };
+  }
+
+  /**
    * Send an email with retry capability
    */
   async sendEmail(options: EmailOptions): Promise<SendResult> {
     // Validate parameters
-    const from = options.from || this.config.user;
-    const { to, subject } = options;
+    const rawFrom = options.from || this.config.user;
+    const { subject } = options;
     const text = options.text || '';
     const html = options.html || '';
 
+    const toList = Array.isArray(options.to) ? options.to : [options.to];
+    const ccList = options.cc
+      ? Array.isArray(options.cc)
+        ? options.cc
+        : [options.cc]
+      : [];
+    const bccList = options.bcc
+      ? Array.isArray(options.bcc)
+        ? options.bcc
+        : [options.bcc]
+      : [];
+
     // Validate required fields
-    if (!from || !to || !subject || (!text && !html)) {
+    if (!rawFrom || !options.to || !subject || (!text && !html)) {
       return {
         success: false,
         error:
@@ -579,28 +843,22 @@ export class SMTPClient {
       };
     }
 
-    // Validate email addresses (unless validation is skipped for test providers)
-    const recipients = Array.isArray(options.to) ? options.to : [options.to];
-
-    if (!this.config.skipEmailValidation) {
-      if (!validateEmail(from)) {
-        return {
-          success: false,
-          error: 'Invalid email address format'
-        };
-      }
-
-      for (const recipient of recipients) {
-        if (!validateEmail(recipient)) {
-          return {
-            success: false,
-            error: `Invalid recipient email address format: ${recipient}`
-          };
-        }
-      }
-    } else {
-      this.log('Email validation skipped (testing mode)');
+    if (toList.length === 0) {
+      return {
+        success: false,
+        error: 'No recipients specified'
+      };
     }
+
+    const prepared = this.prepareAddresses(rawFrom, toList, ccList, bccList);
+    if ('error' in prepared) {
+      return {
+        success: false,
+        error: prepared.error
+      };
+    }
+
+    const { from, recipients, cc, bcc } = prepared;
 
     // Try sending with retries for transient errors
     for (
@@ -627,42 +885,36 @@ export class SMTPClient {
         // Set sender and recipient(s)
         await this.sendCommand(`MAIL FROM:<${from}>`, 250);
         for (const recipient of recipients)
-          await this.sendCommand(`RCPT TO:<${recipient}>`, 250);
+          await this.sendCommand(`RCPT TO:<${recipient}>`, [250, 251]);
 
         // Add CC recipients to RCPT commands
-        if (options.cc) {
-          const ccList = Array.isArray(options.cc) ? options.cc : [options.cc];
-          for (const cc of ccList) {
-            if (validateEmail(cc))
-              await this.sendCommand(`RCPT TO:<${cc}>`, 250);
-          }
+        for (const ccAddress of cc) {
+          await this.sendCommand(`RCPT TO:<${ccAddress}>`, [250, 251]);
         }
 
         // Add BCC recipients to RCPT commands (but not to headers)
-        if (options.bcc) {
-          const bccList = Array.isArray(options.bcc)
-            ? options.bcc
-            : [options.bcc];
-          for (const bcc of bccList) {
-            if (validateEmail(bcc))
-              await this.sendCommand(`RCPT TO:<${bcc}>`, 250);
-          }
+        for (const bccAddress of bcc) {
+          await this.sendCommand(`RCPT TO:<${bccAddress}>`, [250, 251]);
         }
 
         // Send email data
         await this.sendCommand('DATA', 354);
 
         // Create email content with text and/or HTML
-        const emailContent = this.createMultipartEmail(options);
-        if (emailContent.length > this.maxEmailSize) {
+        const emailContent = this.createMessage(options);
+        if (Buffer.byteLength(emailContent) > this.maxEmailSize) {
           return {
             success: false,
             error: 'Email size exceeds maximum allowed'
           };
         }
 
+        // Normalize line endings to CRLF and apply dot-stuffing per RFC 5321 section 4.5.2
+        const normalizedContent = emailContent.replace(/\r?\n/g, '\r\n');
+        const stuffedContent = normalizedContent.replace(/(^|\r\n)\./g, '$1..');
+
         // Send content and finalize with a single dot
-        await this.sendCommand(`${emailContent}\r\n.`, 250);
+        await this.sendCommand(`${stuffedContent}\r\n.`, 250);
 
         // Extract message ID from the content
         const messageIdMatch = /Message-ID: (.*)/i.exec(emailContent);
@@ -679,7 +931,7 @@ export class SMTPClient {
 
         // Don't retry certain permanent errors
         const isPermanentError =
-          errorMessage.includes('5.') || // 5xx SMTP errors are permanent
+          /\b5\d\d\b/.test(errorMessage) || // 5xx SMTP errors are permanent
           errorMessage.includes('Authentication failed') ||
           errorMessage.includes('certificate');
 
@@ -700,7 +952,7 @@ export class SMTPClient {
         }
 
         this.socket?.end();
-        this.connected = false;
+        this.resetSessionState();
       }
     }
 
@@ -709,6 +961,15 @@ export class SMTPClient {
       success: false,
       error: 'Maximum retry count exceeded'
     };
+  }
+
+  /**
+   * Reset session-specific state after a disconnect or failed attempt
+   */
+  private resetSessionState(): void {
+    this.connected = false;
+    this.secureMode = this.config.secure;
+    this.serverCapabilities = [];
   }
 
   /**
@@ -725,8 +986,9 @@ export class SMTPClient {
       if (this.socket) {
         this.socket.destroy();
         this.socket = null;
-        this.connected = false;
       }
+
+      this.resetSessionState();
     }
   }
 }

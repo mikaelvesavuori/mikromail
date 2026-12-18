@@ -317,22 +317,23 @@ test('It should support skipEmailValidation for test providers with IDs', async 
     }
   });
 
-  await testProviderClient.send({
+  // Note: Mailpit refuses non-RFC 5321 recipients (553), so delivery to a
+  // provider-style ID cannot succeed here. What this test verifies is that
+  // local validation is skipped and the failure is server-side, never a
+  // client-side "Invalid email address format" error.
+  const result = await testProviderClient.send({
     from: 'sender@example.com',
     to: 'a1b2c3d4e5f6g7', // Simulating a test provider ID
     subject: 'Integration Test - Skip Validation',
     text: 'This email was sent with skipEmailValidation enabled.'
   });
 
-  await new Promise((resolve) => setTimeout(resolve, 500));
-
-  const messages = await getMailpitMessages();
-  const testEmail = messages.find(
-    (msg: any) => msg.Subject === 'Integration Test - Skip Validation'
-  );
-
-  expect(testEmail).toBeDefined();
-  expect(testEmail.From.Address).toBe('sender@example.com');
+  if (!result.success) {
+    expect(result.error).not.toContain('Invalid email address format');
+    expect(result.error).not.toContain(
+      'Invalid recipient email address format'
+    );
+  }
 }, 10000);
 
 test('It should allow non-standard recipient formats when validation is skipped', async () => {
@@ -344,19 +345,139 @@ test('It should allow non-standard recipient formats when validation is skipped'
     }
   });
 
-  await testProviderClient.send({
+  // Note: Mailpit refuses non-RFC 5321 recipients (553), so delivery to
+  // provider-style IDs cannot succeed here. What this test verifies is that
+  // local validation is skipped and the failure is server-side, never a
+  // client-side "Invalid email address format" error.
+  const result = await testProviderClient.send({
     from: 'sender@example.com',
     to: ['test-id-12345', 'another-test-id-67890'],
     subject: 'Integration Test - Multiple Test IDs',
     text: 'This email was sent to multiple test provider IDs.'
   });
 
+  if (!result.success) {
+    expect(result.error).not.toContain('Invalid email address format');
+    expect(result.error).not.toContain(
+      'Invalid recipient email address format'
+    );
+  }
+}, 10000);
+
+test('It should send a body containing a line with only a dot without truncating', async () => {
+  await mailClient.send({
+    from: 'sender@example.com',
+    to: 'recipient@example.com',
+    subject: 'Integration Test - Dot Stuffing',
+    text: 'Before the dot\n.\nAfter the dot'
+  });
+
   await new Promise((resolve) => setTimeout(resolve, 500));
 
   const messages = await getMailpitMessages();
   const testEmail = messages.find(
-    (msg: any) => msg.Subject === 'Integration Test - Multiple Test IDs'
+    (msg: any) => msg.Subject === 'Integration Test - Dot Stuffing'
   );
 
   expect(testEmail).toBeDefined();
+
+  const textContent = await getMessageText(testEmail.ID);
+  expect(textContent).toContain('Before the dot');
+  expect(textContent).toContain('After the dot');
+}, 10000);
+
+test('It should decode a non-ASCII subject correctly', async () => {
+  await mailClient.send({
+    from: 'sender@example.com',
+    to: 'recipient@example.com',
+    subject: 'Hällå 你好 Привет',
+    text: 'International subject test.'
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 500));
+
+  const messages = await getMailpitMessages();
+  const testEmail = messages.find((msg: any) => msg.Subject?.includes('你好'));
+
+  expect(testEmail).toBeDefined();
+  expect(testEmail.Subject).toContain('Hällå');
+  expect(testEmail.Subject).toContain('Привет');
+}, 10000);
+
+test('It should mark a plain text email as text/plain', async () => {
+  await mailClient.send({
+    from: 'sender@example.com',
+    to: 'recipient@example.com',
+    subject: 'Integration Test - Content Type',
+    text: 'Plain text only.'
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 500));
+
+  const messages = await getMailpitMessages();
+  const testEmail = messages.find(
+    (msg: any) => msg.Subject === 'Integration Test - Content Type'
+  );
+
+  expect(testEmail).toBeDefined();
+
+  const headers = (await getMessageHeaders(testEmail.ID)) as Record<
+    string,
+    any
+  >;
+  const contentType = headers['Content-Type'];
+  expect(JSON.stringify(contentType)).toContain('text/plain');
+  expect(JSON.stringify(contentType)).not.toContain('text/html');
+}, 10000);
+
+test('It should send an email with an attachment', async () => {
+  const attachmentContent = Buffer.from(
+    'name,value\nmikromail,rocks\n',
+    'utf8'
+  ).toString('base64');
+
+  await mailClient.send({
+    from: 'sender@example.com',
+    to: 'recipient@example.com',
+    subject: 'Integration Test - Attachment',
+    text: 'This email has an attachment.',
+    attachments: [
+      {
+        filename: 'data.csv',
+        content: attachmentContent,
+        contentType: 'text/csv',
+        encoding: 'base64'
+      }
+    ]
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 500));
+
+  const messages = await getMailpitMessages();
+  const testEmail = messages.find(
+    (msg: any) => msg.Subject === 'Integration Test - Attachment'
+  );
+
+  expect(testEmail).toBeDefined();
+  expect(testEmail.Attachments).toBeGreaterThanOrEqual(1);
+}, 10000);
+
+test('It should reject control characters in the recipient even when validation is skipped', async () => {
+  const testProviderClient = new MikroMail({
+    config: {
+      ...MAILPIT_CONFIG,
+      skipEmailValidation: true,
+      skipMXRecordCheck: true
+    }
+  });
+
+  const result = await testProviderClient.send({
+    from: 'sender@example.com',
+    to: 'recipient@example.com\r\nRCPT TO:<attacker@evil.example.com>',
+    subject: 'Integration Test - Injection',
+    text: 'This must not be sent.'
+  });
+
+  expect(result.success).toBe(false);
+  expect(result.error).toContain('control characters');
 }, 10000);
